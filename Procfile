@@ -1,1 +1,1 @@
-worker: python bot.py
+worker: python voxels_mb.py
