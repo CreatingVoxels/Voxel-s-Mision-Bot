@@ -10,8 +10,157 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
+# Guarda los IDs de usuarios con ticket abierto
+tickets_abiertos = set()
 
-# ── Ventana para "Personalizado" (el usuario escribe su misión) ───────────
+
+# ── Ventana para que el usuario envíe su prueba ───────────────────────────
+class VentanaPrueba(discord.ui.Modal, title="Enviar prueba de misión"):
+    enlace = discord.ui.TextInput(
+        label="Enlace de tu imagen o video",
+        style=discord.TextStyle.short,
+        placeholder="Pega aquí el enlace de tu prueba (imgur, youtube, etc)...",
+        required=True
+    )
+    comentario = discord.ui.TextInput(
+        label="Comentario (opcional)",
+        style=discord.TextStyle.paragraph,
+        placeholder="¿Algo que quieras añadir?",
+        required=False
+    )
+
+    def __init__(self, usuario: discord.User, categoria: str, emoji: str, mensaje_ticket: discord.Message):
+        super().__init__()
+        self.usuario = usuario
+        self.categoria = categoria
+        self.emoji = emoji
+        self.mensaje_ticket = mensaje_ticket
+
+    async def on_submit(self, interaccion: discord.Interaction):
+        # Editar el ticket de mods con la prueba del usuario
+        embed_prueba = discord.Embed(
+            title=f"📸 Prueba recibida — {self.emoji} {self.categoria}",
+            color=discord.Color.blurple()
+        )
+        embed_prueba.add_field(name="Usuario", value=self.usuario.mention, inline=False)
+        embed_prueba.add_field(name="Prueba", value=self.enlace.value, inline=False)
+        if self.comentario.value:
+            embed_prueba.add_field(name="Comentario", value=self.comentario.value, inline=False)
+        embed_prueba.set_footer(text="Revisa la prueba y confirma o rechaza la misión")
+
+        await self.mensaje_ticket.edit(
+            embed=embed_prueba,
+            view=VistaConfirmar(self.usuario, self.categoria, self.emoji, self.mensaje_ticket)
+        )
+
+        await interaccion.response.send_message(
+            "✅ Prueba enviada a los moderadores. Espera su confirmación.",
+            ephemeral=True
+        )
+
+
+# ── Vista para que el usuario envíe prueba ───────────────────────────────
+class VistaEnviarPrueba(discord.ui.View):
+    def __init__(self, usuario: discord.User, categoria: str, emoji: str, mensaje_ticket: discord.Message):
+        super().__init__(timeout=None)
+        self.usuario = usuario
+        self.categoria = categoria
+        self.emoji = emoji
+        self.mensaje_ticket = mensaje_ticket
+
+    @discord.ui.button(label="📸 Enviar prueba", style=discord.ButtonStyle.blurple, custom_id="enviar_prueba")
+    async def enviar_prueba(self, interaccion: discord.Interaction, boton: discord.ui.Button):
+        if interaccion.user.id != self.usuario.id:
+            await interaccion.response.send_message("❌ Este botón no es para ti.", ephemeral=True)
+            return
+        await interaccion.response.send_modal(
+            VentanaPrueba(self.usuario, self.categoria, self.emoji, self.mensaje_ticket)
+        )
+
+
+# ── Vista para que el mod confirme o rechace la misión ───────────────────
+class VistaConfirmar(discord.ui.View):
+    def __init__(self, usuario: discord.User, categoria: str, emoji: str, mensaje_ticket: discord.Message):
+        super().__init__(timeout=None)
+        self.usuario = usuario
+        self.categoria = categoria
+        self.emoji = emoji
+        self.mensaje_ticket = mensaje_ticket
+        self.gestionado = False
+
+    @discord.ui.button(label="✅ Confirmar misión completada", style=discord.ButtonStyle.green)
+    async def confirmar(self, interaccion: discord.Interaction, boton: discord.ui.Button):
+        if self.gestionado:
+            await interaccion.response.send_message("❌ Este ticket ya fue gestionado.", ephemeral=True)
+            return
+        self.gestionado = True
+
+        # Liberar al usuario para que pueda abrir otro ticket
+        tickets_abiertos.discard(self.usuario.id)
+
+        # Avisar al usuario
+        try:
+            embed_completado = discord.Embed(
+                title="🎉 ¡Misión completada!",
+                description=f"Un moderador ha confirmado que completaste tu misión de **{self.emoji} {self.categoria}**. ¡Bien hecho!",
+                color=discord.Color.green()
+            )
+            embed_completado.set_footer(text=f"Confirmado por {interaccion.user.display_name}")
+            await self.usuario.send(embed=embed_completado)
+        except discord.Forbidden:
+            pass
+
+        # Cerrar el ticket
+        embed_cerrado = discord.Embed(
+            title="🔒 Misión confirmada y ticket cerrado",
+            color=discord.Color.dark_green()
+        )
+        embed_cerrado.add_field(name="Usuario", value=self.usuario.mention)
+        embed_cerrado.add_field(name="Categoría", value=f"{self.emoji} {self.categoria}")
+        embed_cerrado.set_footer(text=f"Confirmado por {interaccion.user.display_name}")
+        await self.mensaje_ticket.edit(embed=embed_cerrado, view=None)
+
+        await interaccion.response.send_message("✅ Misión confirmada y ticket cerrado.", ephemeral=True)
+
+    @discord.ui.button(label="❌ Rechazar prueba", style=discord.ButtonStyle.red)
+    async def rechazar(self, interaccion: discord.Interaction, boton: discord.ui.Button):
+        if self.gestionado:
+            await interaccion.response.send_message("❌ Este ticket ya fue gestionado.", ephemeral=True)
+            return
+        self.gestionado = True
+
+        # Avisar al usuario que fue rechazado y que envíe otra prueba
+        try:
+            embed_rechazado = discord.Embed(
+                title="❌ Prueba rechazada",
+                description=f"Un moderador ha rechazado tu prueba para la misión de **{self.emoji} {self.categoria}**. Por favor envía otra prueba.",
+                color=discord.Color.red()
+            )
+            embed_rechazado.set_footer(text=f"Rechazado por {interaccion.user.display_name}")
+            await self.usuario.send(
+                embed=embed_rechazado,
+                view=VistaEnviarPrueba(self.usuario, self.categoria, self.emoji, self.mensaje_ticket)
+            )
+        except discord.Forbidden:
+            pass
+
+        # Volver al estado de espera de prueba
+        embed_espera = discord.Embed(
+            title=f"⏳ Esperando nueva prueba — {self.emoji} {self.categoria}",
+            color=discord.Color.orange()
+        )
+        embed_espera.add_field(name="Usuario", value=self.usuario.mention)
+        embed_espera.add_field(name="Estado", value="Prueba rechazada, esperando nueva prueba del usuario")
+        embed_espera.set_footer(text=f"Rechazado por {interaccion.user.display_name}")
+        await self.mensaje_ticket.edit(
+            embed=embed_espera,
+            view=VistaConfirmar(self.usuario, self.categoria, self.emoji, self.mensaje_ticket)
+        )
+
+        await interaccion.response.send_message("❌ Prueba rechazada. El usuario puede enviar otra.", ephemeral=True)
+
+
+# ── Ventana para "Personalizado" ──────────────────────────────────────────
 class VentanaPersonalizado(discord.ui.Modal, title="Misión personalizada"):
     descripcion = discord.ui.TextInput(
         label="¿Qué misión quieres hacer?",
@@ -66,6 +215,7 @@ class VentanaMision(discord.ui.Modal, title="Escribir misión"):
         emojis_dif = {"Fácil": "🟢", "Medio": "🟡", "Difícil": "🔴"}
 
         try:
+            # Enviar misión al usuario con botón para enviar prueba
             embed = discord.Embed(
                 title=f"📜 Tu misión de {self.emoji} {self.categoria}",
                 color=colores.get(self.dificultad, discord.Color.gold())
@@ -75,27 +225,33 @@ class VentanaMision(discord.ui.Modal, title="Escribir misión"):
             embed.add_field(name="Misión", value=self.mision.value, inline=False)
             embed.add_field(name="Dificultad", value=f"{emojis_dif[self.dificultad]} {self.dificultad}", inline=True)
             embed.add_field(name="Recompensa", value=f"🏆 {self.recompensa.value}", inline=True)
-            embed.set_footer(text=f"Misión asignada por {interaccion.user.display_name}")
-            await self.usuario.send(embed=embed)
+            embed.set_footer(text="Cuando completes la misión, usa el botón de abajo para enviar tu prueba")
+
+            await self.usuario.send(
+                embed=embed,
+                view=VistaEnviarPrueba(self.usuario, self.categoria, self.emoji, self.mensaje_ticket)
+            )
 
             await interaccion.response.send_message(
                 f"✅ Misión enviada a {self.usuario.mention}.",
                 ephemeral=True
             )
 
-            embed_cerrado = discord.Embed(
-                title="🔒 Ticket cerrado",
-                color=discord.Color.dark_gray()
+            # Cerrar ticket hasta que el usuario envíe prueba
+            embed_espera = discord.Embed(
+                title=f"⏳ Misión asignada — esperando prueba",
+                color=discord.Color.blurple()
             )
-            embed_cerrado.add_field(name="Usuario", value=self.usuario.mention)
-            embed_cerrado.add_field(name="Categoría", value=f"{self.emoji} {self.categoria}")
-            embed_cerrado.add_field(name="Dificultad", value=f"{emojis_dif[self.dificultad]} {self.dificultad}")
-            embed_cerrado.add_field(name="Misión enviada", value=self.mision.value, inline=False)
-            embed_cerrado.add_field(name="Recompensa", value=f"🏆 {self.recompensa.value}", inline=False)
-            embed_cerrado.set_footer(text=f"Gestionado por {interaccion.user.display_name}")
-            await self.mensaje_ticket.edit(embed=embed_cerrado, view=None)
+            embed_espera.add_field(name="Usuario", value=self.usuario.mention)
+            embed_espera.add_field(name="Categoría", value=f"{self.emoji} {self.categoria}")
+            embed_espera.add_field(name="Dificultad", value=f"{emojis_dif[self.dificultad]} {self.dificultad}")
+            embed_espera.add_field(name="Misión", value=self.mision.value, inline=False)
+            embed_espera.add_field(name="Recompensa", value=f"🏆 {self.recompensa.value}", inline=False)
+            embed_espera.set_footer(text=f"Asignado por {interaccion.user.display_name} · Esperando prueba del usuario")
+            await self.mensaje_ticket.edit(embed=embed_espera, view=None)
 
         except discord.Forbidden:
+            tickets_abiertos.discard(self.usuario.id)
             await interaccion.response.send_message(
                 f"❌ No se pudo enviar el mensaje a {self.usuario.mention}. Tiene los mensajes privados cerrados.",
                 ephemeral=True
@@ -238,6 +394,14 @@ class VistaMision(discord.ui.View):
 
     @discord.ui.button(label="📜 Pedir misión", style=discord.ButtonStyle.green, custom_id="pedir_mision")
     async def pedir_mision(self, interaccion: discord.Interaction, boton: discord.ui.Button):
+        if interaccion.user.id in tickets_abiertos:
+            await interaccion.response.send_message(
+                "❌ Ya tienes un ticket abierto. Completa tu misión actual antes de pedir otra.",
+                ephemeral=True
+            )
+            return
+
+        tickets_abiertos.add(interaccion.user.id)
         vista = VistaCategorias(autor=interaccion.user)
         await interaccion.response.send_message(
             "¿Qué tipo de misión quieres?",
